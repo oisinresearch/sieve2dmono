@@ -29,12 +29,6 @@ int128_t MASK64;
 
 // ==================== DATA STRUCTURES ====================
 
-// 2D sieve: id = x + ((y + B2) << B1bits)
-struct keyval {
-    int     id;
-    uint8_t logp;
-};
-
 struct SieveSide {
     int k;
     vector<int> p;
@@ -44,14 +38,12 @@ struct SieveSide {
     uint8_t threshold;
 };
 
-// Workspace for latsieve2dmono: holds per-prime CRT tables, the
-// special-q lattice basis, and the L2 scratch space.
 struct SieveWorkspace {
-    vector<int64_t> modpinvq;   // modinv(q, p[i])
-    vector<int64_t> modqinvp;   // modinv(p[i], q)
-    int64_t L[4];               // special-q lattice basis (LLL-reduced)
-    int64_t qLinv[4];           // adjugate  q·L^{-1}
-    L2Workspace l2ws;           // scratch space for int64L2 (always 2×2)
+    vector<int64_t> modpinvq;
+    vector<int64_t> modqinvp;
+    int64_t L[4];
+    int64_t qLinv[4];
+    L2Workspace l2ws;
 
     explicit SieveWorkspace(int max_nump)
         : modpinvq(max_nump, 0), modqinvp(max_nump, 0), l2ws(2, 2) {}
@@ -69,7 +61,7 @@ bool EECM_mpz(mpz_t N, mpz_t S, mpz_t factor, int d, int a, int X0, int Y0, int 
 bool EECM_int128(int128_t N, mpz_t S, int128_t &factor, int d, int a, int X0, int Y0, int Z0, int64_t, int64_t);
 int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int64_t q, int l,
                    int* allp, int nump, int* s, int* num_smodp,
-                   keyval* M, int Mlen, int* B, bool switchab, SieveWorkspace& ws);
+                   uint8_t* sieve_array, int64_t Mlen, int* B, bool switchab, SieveWorkspace& ws);
 
 // ==================== MATH HELPERS ====================
 
@@ -89,13 +81,6 @@ inline int64_t mod(int64_t a, int64_t m) {
     return r;
 }
 
-inline int minnonneg(int j1, int j2) {
-    if (j1 < 0 && j2 < 0) return 0;
-    if (j1 < 0) return j2;
-    if (j2 < 0) return j1;
-    return min(j1, j2);
-}
-
 inline void mat2x2prod(const int64_t* A, const int64_t* B, int64_t* out) {
     out[0] = A[0]*B[0] + A[1]*B[2];
     out[1] = A[0]*B[1] + A[1]*B[3];
@@ -103,13 +88,51 @@ inline void mat2x2prod(const int64_t* A, const int64_t* B, int64_t* out) {
     out[3] = A[2]*B[1] + A[3]*B[3];
 }
 
+inline int64_t floor_div(int64_t a, int64_t b) {
+    return (a >= 0) ? (a / b) : ((a - b + 1) / b);
+}
+
+inline int64_t ceil_div(int64_t a, int64_t b) {
+    return (a >= 0) ? ((a + b - 1) / b) : (a / b);
+}
+
+// Computes the exact integer segment [j_start, j_end] where the line 
+// (x, y) + j*(u1, u2) intersects the bounding box x in [0, B1-1], y in [-B2, B2-1].
+bool intersect_line_box(int64_t x, int64_t y, int64_t u1, int64_t u2, 
+                        int64_t B1, int64_t B2, 
+                        int64_t& j_start, int64_t& j_end) 
+{
+    int64_t j_min = -2000000000000000000LL;
+    int64_t j_max =  2000000000000000000LL;
+
+    auto update_bounds = [&](int64_t u, int64_t X, int64_t L, int64_t U) {
+        if (u == 0) {
+            if (X < L || X > U) { j_min = 1; j_max = -1; }
+        } else if (u > 0) {
+            j_min = std::max(j_min, ceil_div(L - X, u));
+            j_max = std::min(j_max, floor_div(U - X, u));
+        } else {
+            int64_t pos_u = -u;
+            j_min = std::max(j_min, ceil_div(X - U, pos_u));
+            j_max = std::min(j_max, floor_div(X - L, pos_u));
+        }
+    };
+
+    update_bounds(u1, x, 0, B1 - 1);
+    update_bounds(u2, y, -B2, B2 - 1);
+
+    if (j_min <= j_max) {
+        j_start = j_min;
+        j_end = j_max;
+        return true;
+    }
+    return false;
+}
+
 // ==================== I/O HELPERS ====================
 
-
-
 void load_poly(const char* filename, mpz_t* f0_coeffs, int &deg_f0) {
-
-	deg_f0 = 0;
+    deg_f0 = 0;
     for (int i = 0; i < 20; i++) mpz_init_set_ui(f0_coeffs[i], 0);
 
     ifstream file(filename);
@@ -128,7 +151,6 @@ void load_poly(const char* filename, mpz_t* f0_coeffs, int &deg_f0) {
         string val_str = line.substr(colon + 1);
         val_str.erase(0, val_str.find_first_not_of(" \t"));
 
-        // Only parsing c0, c1... for f0 side
         if (key[0] == 'c') {
             int idx = stoi(key.substr(1));
             if (idx >= 0 && idx < 20) {
@@ -143,7 +165,7 @@ void load_factor_base(const char* filename, SieveSide* sides, uint8_t* th) {
     ifstream fbfile(filename);
     if (!fbfile.is_open()) { cerr << "Error: Could not open FB file." << endl; exit(1); }
     string line;
-    getline(fbfile, line); // Skip header
+    getline(fbfile, line);
     for (int s = 0; s < 1; s++) {
         getline(fbfile, line);
         sides[s].k = stoi(line);
@@ -172,27 +194,25 @@ void load_factor_base(const char* filename, SieveSide* sides, uint8_t* th) {
 
 int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int64_t q, int l,
                    int* allp, int nump, int* s, int* num_smodp,
-                   keyval* M, int Mlen, int* B, bool switchab, SieveWorkspace& ws)
+                   uint8_t* sieve_array, int64_t Mlen, int* B, bool switchab, SieveWorkspace& ws)
 {
     int64_t L2[4], L3[4];
 
-    // Grow CRT tables if this side has more primes than the workspace was built for
     if ((int)ws.modpinvq.size() < nump) {
         ws.modpinvq.resize(nump, 0);
         ws.modqinvp.resize(nump, 0);
     }
 
+    memset(sieve_array, 0, Mlen * sizeof(uint8_t));
+    int hits = 0;
+
     int64_t* r = new int64_t[degfq + 1]();
     int numl = polrootsmod(f, degfq, r, q);
 
     int B1bits = B[0];
-    int B2bits = B[1];
     int B1    = 1 << B1bits;
-    int B2    = 1 << B2bits;
-    int B1max = B1 - 1;
-    int B2max = B2 - 1;
+    int B2    = 1 << B[1];
 
-    // Fill CRT helpers for every factor-base prime
     for (int i = 0; i < nump; i++) {
         int64_t p = allp[i];
         if (p == q) { ws.modpinvq[i] = 0; ws.modqinvp[i] = 0; continue; }
@@ -200,7 +220,6 @@ int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int
         ws.modqinvp[i] = modinv(p, q);
     }
 
-    // Build special-q lattice basis into ws.L and LLL-reduce it
     int64_t* L = ws.L;
     if (!switchab) {
         L[0] = q; L[1] = -r[l];
@@ -219,13 +238,11 @@ int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int
         L[2] = 0; L[3] = q;
     }
 
-    // Compute adjugate (= q · L^{-1}) into ws.qLinv
     int64_t* qLinv = ws.qLinv;
     qLinv[0] =  L[3]; qLinv[1] = -L[1];
     qLinv[2] = -L[2]; qLinv[3] =  L[0];
 
-    int i = imin;   // skip the very smallest primes
-    int m = 0;
+    int i = imin;
     cout << "# Starting sieve at prime " << allp[i] << endl;
 
     while (i < nump) {
@@ -257,32 +274,26 @@ int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int
             mat2x2prod(qLinv, L2, L3);
             for (int ii = 0; ii < 4; ii++) L3[ii] /= q;
 
-            int u1 = (int)L3[0], u2 = (int)L3[2];
-            int v1 = (int)L3[1], v2 = (int)L3[3];
-
-            int x = 0, y = 0;
-            int s1 = x, s2 = y;
+            int64_t u1 = L3[0], u2 = L3[2];
+            int64_t v1 = L3[1], v2 = L3[3];
+            int64_t x = 0, y = 0;
 
             // Forward sweep
             bool inplane = true;
             while (inplane) {
-                int u1B  = (u1 < 0) ? B1max : 0;
-                int u2B  = (u2 < 0) ? B2max : -B2;
-                int j1   = (u1 == 0) ? -1 : (x - u1B) / u1;
-                int j2   = (u2 == 0) ? -1 : (y - u2B) / u2;
-                int jmin = minnonneg(j1, j2);
-                x -= jmin * u1; y -= jmin * u2;
-                if (x >= 0 && x < B1 && y >= -B2 && y < B2) {
-                    int u1Bx = (u1 < 0) ? 0 : B1max;
-                    int u2Bx = (u2 < 0) ? -B2 : B2max;
-                    j1   = (u1 == 0) ? -1 : (u1Bx - x) / u1;
-                    j2   = (u2 == 0) ? -1 : (u2Bx - y) / u2;
-                    jmin = minnonneg(j1, j2);
-                    for (int j = 0; j <= jmin; j++) {
-                        int id = x + ((y + B2) << B1bits);
-                        M[m++] = { id, logp };
-                        x += u1; y += u2;
+                int64_t j_start, j_end;
+                if (intersect_line_box(x, y, u1, u2, B1, B2, j_start, j_end)) {
+                    int64_t cx = x + j_start * u1;
+                    int64_t cy = y + j_start * u2;
+                    int id = cx + ((cy + B2) << B1bits);
+                    int id_step = u1 + (u2 * (1 << B1bits));
+                    int count = j_end - j_start + 1;
+                    
+                    for (int j = 0; j < count; j++) {
+                        sieve_array[id] += logp;
+                        id += id_step;
                     }
+                    hits += count;
                     x += v1; y += v2;
                 } else {
                     inplane = false;
@@ -290,154 +301,56 @@ int latsieve2dmono(int64_t skew, int64_t* f, int degfq, int degfp, int imin, int
             }
 
             // Backward sweep
-            x = s1 - v1; y = s2 - v2;
+            x = -v1; y = -v2;
             inplane = true;
             while (inplane) {
-                int u1B  = (u1 < 0) ? B1max : 0;
-                int u2B  = (u2 < 0) ? B2max : -B2;
-                int j1   = (u1 == 0) ? -1 : (x - u1B) / u1;
-                int j2   = (u2 == 0) ? -1 : (y - u2B) / u2;
-                int jmin = minnonneg(j1, j2);
-                x -= jmin * u1; y -= jmin * u2;
-                if (x >= 0 && x < B1 && y >= -B2 && y < B2) {
-                    int u1Bx = (u1 < 0) ? 0 : B1max;
-                    int u2Bx = (u2 < 0) ? -B2 : B2max;
-                    j1   = (u1 == 0) ? -1 : (u1Bx - x) / u1;
-                    j2   = (u2 == 0) ? -1 : (u2Bx - y) / u2;
-                    jmin = minnonneg(j1, j2);
-                    for (int j = 0; j <= jmin; j++) {
-                        int id = x + ((y + B2) << B1bits);
-                        M[m++] = { id, logp };
-                        x += u1; y += u2;
+                int64_t j_start, j_end;
+                if (intersect_line_box(x, y, u1, u2, B1, B2, j_start, j_end)) {
+                    int64_t cx = x + j_start * u1;
+                    int64_t cy = y + j_start * u2;
+                    int id = cx + ((cy + B2) << B1bits);
+                    int id_step = u1 + (u2 * (1 << B1bits));
+                    int count = j_end - j_start + 1;
+                    
+                    for (int j = 0; j < count; j++) {
+                        sieve_array[id] += logp;
+                        id += id_step;
                     }
+                    hits += count;
                     x -= v1; y -= v2;
                 } else {
                     inplane = false;
                 }
             }
         }
-
         i++;
-        if (m > Mlen) {
-            cout << "WARNING! m > Mlen" << endl;
-            exit(1);
-        }
     }
 
     delete[] r;
-    return m;
+    return hits;
 }
 
 // ==================== CANDIDATE COLLECTION (2D) ====================
 
-void id2ab(int id, int B1bits, int B2, int64_t &x, int64_t &y) {
-    int64_t B1 = 1LL << B1bits;
-    x = (id & (B1 - 1)) - (B1 >> 1);
-    y = (id >> B1bits) - B2;
-}
-
-inline bool bucket_sorter(const keyval& a, const keyval& b) { return a.id < b.id; }
-
-void collect_candidates_2d(uint8_t threshold, keyval* M, int m_count, int64_t* L,
+void collect_candidates_2d(uint8_t threshold, const uint8_t* sieve_array, int64_t Mlen, int64_t* L,
                             int B1bits, int B2bits, vector<int64_t>& rel_list)
 {
-    if (m_count <= 0) return;
-
-    // --- 4-Pass Radix Sort (LSD) ---
-    // Requires an extra buffer, but is significantly faster than std::sort
-    keyval* tmp = (keyval*)malloc(m_count * sizeof(keyval));
-    keyval* src = M;
-    keyval* dst = tmp;
-
-    for (int shift = 0; shift < 32; shift += 8) {
-        size_t counts[256] = {0};
-        for (int i = 0; i < m_count; i++) counts[(src[i].id >> shift) & 0xFF]++;
-        
-        size_t pos = 0;
-        for (int i = 0; i < 256; i++) {
-            size_t c = counts[i];
-            counts[i] = pos;
-            pos += c;
-        }
-
-        for (int i = 0; i < m_count; i++) {
-            dst[counts[(src[i].id >> shift) & 0xFF]++] = src[i];
-        }
-        swap(src, dst); 
-    }
-    // After 4 passes and 4 swaps, 'src' points back to the original 'M' buffer
-    // --- End Radix Sort ---
-
     int B1 = 1 << B1bits;
     int B2 = 1 << B2bits;
-    int B2x2 = B2 * 2;
 
-    uint32_t lastid = src[0].id;
-    int sumlogp = src[0].logp;
-
-    // Process grouped IDs
-    for (int i = 1; i <= m_count; i++) {
-        // Use i == m_count to handle the trailing logic inside one block
-        if (i < m_count && src[i].id == lastid) {
-            sumlogp += src[i].logp;
-        } else {
-            if (sumlogp > threshold) {
-                int64_t x = lastid % B1;
-                int64_t y = ((lastid >> B2bits) % B2x2) - B2;
-                int64_t a = L[0] * x + L[1] * y;
-                int64_t b = L[2] * x + L[3] * y;
-                
-                if (a != 0 && b != 0) {
-                    if (gcd(a, (b < 0 ? -b : b)) == 1) {
-                        rel_list.push_back((int64_t)lastid);
-                    }
+    for (int64_t id = 0; id < Mlen; id++) {
+        if (sieve_array[id] >= threshold) {
+            int64_t x = id & (B1 - 1);
+            int64_t y = (id >> B1bits) - B2;
+            int64_t a = L[0] * x + L[1] * y;
+            int64_t b = L[2] * x + L[3] * y;
+            
+            if (a != 0 && b != 0) {
+                if (gcd(a, (b < 0 ? -b : b)) == 1) {
+                    rel_list.push_back(id);
                 }
             }
-            if (i < m_count) {
-                lastid  = src[i].id;
-                sumlogp = src[i].logp;
-            }
         }
-    }
-
-    free(tmp);
-}
-
-void collect_candidates_2d0(uint8_t threshold, keyval* M, int m_count, int64_t* L,
-                            int B1bits, int B2bits, vector<int64_t>& rel_list)
-{
-	int B1 = 1 << B1bits;
-	int B2 = 1 << B2bits;
-	int B2x2 = B2 * 2;
-    if (m_count == 0) return;
-    sort(M, M + m_count, bucket_sorter);
-    int lastid  = M[0].id;
-    int sumlogp = M[0].logp;
-    for (int i = 1; i < m_count; i++) {
-        if (M[i].id == lastid) {
-            sumlogp += M[i].logp;
-        } else {
-            if (sumlogp > threshold) {
-                int64_t x = lastid % B1;
-                int64_t y = ((lastid >> B2bits) % B2x2) - B2;
-                int64_t a = L[0]*x+L[1]*y;
-                int64_t b = L[2]*x+L[3]*y;
-                int64_t g = gcd(a, b < 0 ? -b : b);
-                if (a != 0 && b != 0 && g == 1)
-                    rel_list.push_back((int64_t)lastid);
-            }
-            lastid  = M[i].id;
-            sumlogp = M[i].logp;
-        }
-    }
-    if (sumlogp > threshold) {
-		int64_t x = lastid % B1;
-		int64_t y = ((lastid >> B2bits) % B2x2) - B2;
-		int64_t a = L[0]*x+L[1]*y;
-		int64_t b = L[2]*x+L[3]*y;
-        int64_t g = gcd(a, b < 0 ? -b : b);
-        if (a != 0 && b != 0 && g == 1)
-            rel_list.push_back((int64_t)lastid);
     }
 }
 
@@ -475,7 +388,7 @@ void trial_divide_side(mpz_t N, const vector<int>& fb_p,
 }
 
 bool cofactorize_side(mpz_t N, mpz_t S, const mpz_class& lpb, string& str, int BASE,
-                      stack<mpz_ptr> QN, stack<int>& Q, int* algarr, mpz_t* pi,
+                      stack<mpz_class>& QN, stack<int>& Q, int* algarr,
                       mpz_t factor, mpz_t p1, mpz_t p2, mpz_t t)
 {
     if (mpz_cmp_ui(N, 1) == 0) return true;
@@ -486,9 +399,10 @@ bool cofactorize_side(mpz_t N, mpz_t S, const mpz_class& lpb, string& str, int B
         return true;
     }
     while (!Q.empty()) Q.pop(); while (!QN.empty()) QN.pop();
-    QN.push(N); Q.push(2); Q.push(1); Q.push(0); Q.push(3);
+    QN.push(mpz_class(N)); Q.push(2); Q.push(1); Q.push(0); Q.push(3);
     while (!QN.empty()) {
-        mpz_ptr Ncur = QN.top(); QN.pop();
+        mpz_class Ncur_cls = QN.top(); QN.pop();
+        mpz_ptr Ncur = Ncur_cls.get_mpz_t();
         int l = Q.top(); Q.pop();
         int j = 0; bool factored = false;
         while (!factored) {
@@ -504,17 +418,19 @@ bool cofactorize_side(mpz_t N, mpz_t S, const mpz_class& lpb, string& str, int B
                 for (int lt = 0; lt < lnext; lt++) algarr[lt] = Q.top(), Q.pop();
                 for (int lt = 0; lt < lnext; lt++) Q.push(algarr[lnext - 1 - lt]);
                 if (lnext) Q.push(lnext);
+                
                 if (mpz_probab_prime_p(p1, 30)) {
                     if (mpz_cmpabs(p1, lpb.get_mpz_t()) > 0) return false;
                     if (!str.empty() && str.back() != ':' && str.back() != ',') str += ",";
                     char buf[32]; mpz_get_str(buf, BASE, p1); str += buf;
-                } else if (lnext) { mpz_set(pi[0], p1); QN.push(pi[0]); }
+                } else if (lnext) { QN.push(mpz_class(p1)); }
                 else return false;
+                
                 if (mpz_probab_prime_p(p2, 30)) {
                     if (mpz_cmpabs(p2, lpb.get_mpz_t()) > 0) return false;
                     if (!str.empty() && str.back() != ':' && str.back() != ',') str += ",";
                     char buf[32]; mpz_get_str(buf, BASE, p2); str += buf;
-                } else if (lnext) { mpz_set(pi[1], p2); QN.push(pi[1]); }
+                } else if (lnext) { QN.push(mpz_class(p2)); }
                 else return false;
             }
         }
@@ -715,14 +631,12 @@ int main(int argc, char** argv)
 {
     MASK64 = ((int128_t)1 << 64) - 1;
 
-    // Usage: ./sievemono2d inputpoly fb q_min q_max lpb th0 cofbits Abits Bbits switchab
     if (argc != 12) {
         cerr << "Usage: ./sievemono2d inputpoly fb imin q_min q_max lpb th0 cofbits "
             "Abits Bbits switchab" << endl;
         return 1;
     }
 
-    // 1. Configuration
     int imin = atoi(argv[3]);
     int64_t q_min    = atoll(argv[4]);
     int64_t q_max    = atoll(argv[5]);
@@ -735,21 +649,17 @@ int main(int argc, char** argv)
 
     int B1   = 1 << ABbits[0];
     int B2   = 1 << ABbits[1];
-    int B2x2 = B2 * 2;
-    int Mlen = B1 * 2l * B2;
+    int64_t Mlen = (int64_t)B1 * B2 * 2;
 
-    // 2. Load polynomials
     double skew = 1.0; int degf0;
     mpz_t f0coeffs[20];
     load_poly(argv[1], f0coeffs, degf0);
     mpz_poly f0; mpz_poly_init(f0, degf0);
     mpz_poly_set_mpz(f0, f0coeffs, degf0);
 
-    // 3. Load factor base
     SieveSide sides[1];
     load_factor_base(argv[2], sides, th);
 
-    // 4. Prime sieve
     vector<int> small_primes;
     {
         int maxs = 1 << 21; vector<char> sv(maxs + 1, 0);
@@ -758,7 +668,6 @@ int main(int argc, char** argv)
         for (int i = 2; i <= maxs; i++) if (!sv[i]) small_primes.push_back(i);
     }
 
-    // Build flat root arrays from the factor-base r arrays
     int nump0 = sides[0].k;
     vector<int> s0(nump0 * degf0, 0), num_smodp0(nump0, 0);
     for (int i = 0; i < nump0; i++) {
@@ -769,29 +678,25 @@ int main(int argc, char** argv)
     vector<int> allp0(nump0);
     for (int i = 0; i < nump0; i++) allp0[i] = sides[0].p[i];
 
-    // 5. Allocate sieve buffer and workspace (one allocation for the whole run)
-    vector<keyval> M(Mlen);
+    uint8_t* sieve_array = new uint8_t[Mlen]();
     SieveWorkspace ws(nump0);
 
-    // 6. Cofactorization setup
-    mpz_t N0, N1, S, factor, p1, p2, t, g1, A, B, pi[8];
+    mpz_t N0, N1, S, factor, p1, p2, t, g1, A, B;
     mpz_t r0; mpz_init(r0);
     mpz_init(N0); mpz_init(N1); mpz_init(S); mpz_init(factor);
     mpz_init(p1); mpz_init(p2); mpz_init(t); mpz_init(g1);
     mpz_init(A);  mpz_init(B);
-    for (int i = 0; i < 8; i++) mpz_init(pi[i]);
+    
     GetlcmScalar(1 << cofbits, S, small_primes.data(), (int)small_primes.size());
     mpz_poly i1; mpz_poly_init(i1, 3);
     vector<int64_t> rel0;
     double t0 = 0;
 
-    // 7. Main loop: iterate over special-q primes in [q_min, q_max]
     int64_t q = q_min;
     while (q < q_max) {
         mpz_set_ui(qmpz, q);
         mpz_nextprime(qmpz, qmpz);
         q = mpz_get_ui(qmpz);
-        // Only use q values that have a root on the algebraic side
         vector<int64_t> rq(degf0 + 1);
         int64_t f0modq[20];
         for (int i = 0; i <= degf0; i++) f0modq[i] = mpz_mod_ui(r0, f0coeffs[i], q);
@@ -801,7 +706,6 @@ int main(int argc, char** argv)
         for (int l = 0; l < numl; l++) {
             cout << "# Special-q = " << q << ", root = " << rq[l] << endl;
 
-            // compute special-q lattice L
             int64_t L[4];
             if (!switchab) {
                 L[0] = q; L[1] = -rq[l];
@@ -811,7 +715,7 @@ int main(int argc, char** argv)
                 L[0] = q*skew; L[1] = -rq[l]*skew;
                 L[2] = 0; L[3] = 1;
             }
-            int64L2(L, 2, 2, ws.l2ws);  // LLL reduce L, time log(q)^2
+            int64L2(L, 2, 2, ws.l2ws);
             if (!switchab) {
                 L[2] /= skew; L[3] /= skew;
             }
@@ -821,49 +725,45 @@ int main(int argc, char** argv)
 
             rel0.clear();
 
-            // Side 0
             cout << "# Starting sieve on side 0..." << endl;
             clock_t start = clock();
             int m0 = latsieve2dmono((int64_t)skew, f0modq, degf0, degf0, imin, q, l,
                                     allp0.data(), nump0, s0.data(), num_smodp0.data(),
-                                    M.data(), Mlen, ABbits, switchab, ws);
+                                    sieve_array, Mlen, ABbits, switchab, ws);
             double t0 = (clock() - start) / (double)CLOCKS_PER_SEC;
             cout << "# Finished! Time taken: " << t0 << "s" << endl;
             cout << "# Size of lattice point list is " << m0 << "." << endl;
             start = clock();
-            collect_candidates_2d(sides[0].threshold, M.data(), m0, L, ABbits[0], ABbits[1], rel0);
+            collect_candidates_2d(sides[0].threshold, sieve_array, Mlen, L, ABbits[0], ABbits[1], rel0);
             t0 = (clock() - start) / (double)CLOCKS_PER_SEC;
             cout << "# " << rel0.size() << " candidates on side 0 (sort: " << t0 << "s)" << endl;
 
-            // print list of potential relations
             int R = 0;
-            for (int i = 0; i < (int)(rel0.size()-1); i++)
+            for (int i = 0; i < (int)(rel0.size()); i++)
             {
                 if (rel0[i] != 0) {
-                    int64_t x = rel0[i] % B1;
-                    int64_t y = ((rel0[i] >> ABbits[1]) % B2x2) - B2;
+                    int64_t x = rel0[i] & (B1 - 1);
+                    int64_t y = (rel0[i] >> ABbits[0]) - B2;
                     if (x != 0 || y != 0) {
-                        /*if (R < 7) {
-                            // compute [a,b]
+                        if (R < 7) {
                             int64_t a = L[0]*x+L[1]*y;
                             int64_t b = L[2]*x+L[3]*y;
                             cout << "#debug: " << rel0[i] << ": " << a << "," << b << ", x=" << x
                                 << ",y=" << y << endl;
-                        }*/
+                        }
                         R++;
                     }
                 }
             }
             cout << "# " << R << " potential relations found." << endl;
 
-            // Cofactorization
             cout << "# Starting cofactorization..." << endl;
             start = clock();
             R = 0;
             stringstream stream;
             for (int64_t rel_id : rel0) {
-                int64_t x = rel_id % B1;
-                int64_t y = ((rel_id >> ABbits[1]) % B2x2) - B2;
+                int64_t x = rel_id & (B1 - 1);
+                int64_t y = (rel_id >> ABbits[0]) - B2;
                 int64_t a = L[0] * x + L[1] * y;
                 int64_t b = L[2] * x + L[3] * y;
                 mpz_set_si(A, a); mpz_set_si(B, b);
@@ -874,9 +774,9 @@ int main(int argc, char** argv)
                 mpz_abs(N0, N0);
                 string str = string(mpz_get_str(NULL, 10, A)) + "," +
                              string(mpz_get_str(NULL, 10, B)) + ":";
-                stack<mpz_ptr> QN; stack<int> Q; int algarr[3];
+                stack<mpz_class> QN; stack<int> Q; int algarr[3];
                 trial_divide_side(N0, sides[0].p, small_primes, str, stream);
-                if (cofactorize_side(N0, S, lpb, str, 16, QN, Q, algarr, pi, factor, p1, p2, t)) {
+                if (cofactorize_side(N0, S, lpb, str, 16, QN, Q, algarr, factor, p1, p2, t)) {
                     R++;
                     cout << str << endl;
                 }
@@ -886,13 +786,13 @@ int main(int argc, char** argv)
         }
     }
 
-    // 8. Cleanup
+    delete[] sieve_array;
     mpz_poly_clear(f0); mpz_poly_clear(i1);
     mpz_clear(N0); mpz_clear(N1); mpz_clear(S); mpz_clear(factor); mpz_clear(r0);
     mpz_clear(p1); mpz_clear(p2); mpz_clear(t); mpz_clear(g1);
     mpz_clear(A); mpz_clear(B); mpz_clear(qmpz);
     for (int i = 0; i < 20; i++) mpz_clear(f0coeffs[i]);
-    for (int i = 0; i < 8; i++) mpz_clear(pi[i]);
+    
     return 0;
 }
 
